@@ -140,6 +140,10 @@ jobs:
           ARTIFACTS_DIR: "/project/artifacts/${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}"
           CHANGELOG_FILE: "/tmp/CHANGELOG"
           PROJECTBASEDIR: "/project" # REMOVE_ME: Fixes https://github.com/SonarSource/sonarcloud-github-action/pull/58
+          # ccache prototype. The cache lives on the /mnt volume with the
+          # build tree and is carried between runs by actions/cache.
+          CCACHE_DIR: "/project/ccache"
+          CCACHE_MAXSIZE: "8G"
         # Run the container as root so GitHub's file-command outputs
         # (GITHUB_OUTPUT/GITHUB_ENV) are writable by actions. The image's
         # "docker" user (UID 1000) does not match the runner user (UID 1001),
@@ -170,6 +174,25 @@ jobs:
             cd /
             echo "--- Disk available ----"
             df -h
+        - name: Install ccache
+          if: matrix.cfg.skip == false
+          shell: bash --noprofile --norc -e -o pipefail {0}
+          run: |
+            # zstd lets actions/cache compress the cache directory quickly.
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ccache zstd
+            ccache --version | sed -n 1p
+        - name: Restore ccache
+          # Runs before "Fix permissions" so the restored files are chowned
+          # to the build user. Bump the v1 prefix when the toolchain image
+          # changes, because the compiler check below is a fixed string.
+          if: matrix.cfg.skip == false
+          uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          with:
+            path: /project/ccache
+            key: ccache-v1-${{ matrix.cfg.sdk }}-${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}-${{ github.sha }}
+            restore-keys: |
+              ccache-v1-${{ matrix.cfg.sdk }}-${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}-
         - name: Fix permissions in docker image
           if: matrix.cfg.skip == false
           # This step deliberately runs as root (container user) to prepare
@@ -223,6 +246,72 @@ jobs:
             cd ${PROJECT_DIR}
             python tools/get-last-notes.py > "${CHANGELOG_FILE}"
             cat "${CHANGELOG_FILE}"
+        - name: Wrap toolchain compilers with ccache
+          if: matrix.cfg.skip == false
+          run: |
+            # The build calls the compilers by absolute path, so ccache cannot
+            # be put in front of them through PATH. Each compiler driver in
+            # bin/ is a link to buildroot's toolchain-wrapper; replace it with
+            # a script that runs ccache on the wrapper instead.
+            # toolchain-wrapper takes the toolchain root from
+            # dirname(argv[0])/.., so the links ccache executes must sit one
+            # level below the root (ccache-real/), not inside bin/.
+            for root in /home/docker/am-toolchains/brcm-arm-hnd/crosstools-*; do
+              [ -d "${root}/bin" ] || continue
+              for drv in "${root}"/bin/*; do
+                name="$(basename "${drv}")"
+                case "${name}" in
+                  *-gcc|*-gcc-[0-9]*|*-g++|*-c++|*-cc) ;;
+                  *) continue ;;
+                esac
+                [ -L "${drv}" ] || continue
+                target="$(readlink -f "${drv}")"
+                [ "$(basename "${target}")" = toolchain-wrapper ] || continue
+                mkdir -p "${root}/ccache-real"
+                ln -sfn "${target}" "${root}/ccache-real/${name}"
+                rm -f "${drv}"
+                # A fixed compiler check avoids running "gcc -v" on every
+                # call; it is safe because the image is pinned by digest.
+                printf '#!/bin/sh\nCCACHE_COMPILERCHECK="string:%s/%s"\nexport CCACHE_COMPILERCHECK\nexec ccache "%s/ccache-real/%s" "$@"\n' \
+                  "$(basename "${root}")" "${name}" "${root}" "${name}" > "${drv}"
+                chmod 755 "${drv}"
+                echo "Wrapped ${drv}"
+              done
+            done
+
+            # Stop here, before the long build, if the wrapped compiler is
+            # broken or ccache never hits.
+            case "${SDK}" in
+              src-rt-5.04axhnd.675x) tc=crosstools-arm-gcc-9.2-linux-4.19-glibc-2.30-binutils-2.32 ;;
+              *) tc=crosstools-arm-gcc-5.5-linux-4.1-glibc-2.26-binutils-2.28.1 ;;
+            esac
+            cc="/home/docker/am-toolchains/brcm-arm-hnd/${tc}/usr/bin/arm-buildroot-linux-gnueabi-gcc"
+            work="$(mktemp -d)"
+            printf '#include <stdio.h>\nint main(void) { puts("ccache"); return 0; }\n' > "${work}/t.c"
+            # ccache skips direct mode for a source file modified in the
+            # current second, so backdate the test file.
+            touch -d '2020-01-01 00:00:00' "${work}/t.c"
+            ccache -z
+            "${cc}" -O2 -c "${work}/t.c" -o "${work}/t1.o"
+            "${cc}" -O2 -c "${work}/t.c" -o "${work}/t2.o"
+            "${cc}" "${work}/t1.o" -o "${work}/t"
+            header="$(readelf -h "${work}/t")"
+            echo "${header}" | grep -E 'Class|Machine'
+            case "${header}" in
+              *Machine:*ARM*) ;;
+              *) echo "::error::The wrapped compiler did not produce an ARM binary."; exit 1 ;;
+            esac
+            cmp "${work}/t1.o" "${work}/t2.o"
+            stats="$(ccache -s)"
+            echo "${stats}"
+            hits="$(echo "${stats}" | awk '/^cache hit \((direct|preprocessed)\)/ {n += $NF} END {print n + 0}')"
+            if [ "${hits}" -lt 1 ]; then
+              echo "::error::The wrapped compiler did not get a ccache hit."
+              exit 1
+            fi
+            rm -rf "${work}"
+            # Count only the firmware build in the statistics.
+            ccache -z
         - name: "Build"
           if: matrix.cfg.skip == false
           run: |
@@ -259,7 +348,25 @@ jobs:
             # #### Just for testing ####
             # mkdir -p "${PROJECT_DIR}/release/${SDK}/image/"
             # echo "TEST" > "${PROJECT_DIR}/release/${SDK}/image/${MODEL}_${UI}_puresqubi.w"
-            
+
+        - name: ccache statistics
+          if: always() && matrix.cfg.skip == false
+          # Root shell: the build user cannot write the step summary file.
+          shell: bash --noprofile --norc -e -o pipefail {0}
+          run: |
+            ccache -s
+            {
+              echo "### ccache: ${MODEL} (${UI})"
+              echo '```'
+              ccache -s
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+        - name: Save ccache
+          if: matrix.cfg.skip == false
+          uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          with:
+            path: /project/ccache
+            key: ccache-v1-${{ matrix.cfg.sdk }}-${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}-${{ github.sha }}
         - name: "Prepare artifacts"
           if: matrix.cfg.skip == false
           run: |
