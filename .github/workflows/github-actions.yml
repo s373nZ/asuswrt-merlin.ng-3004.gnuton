@@ -142,9 +142,6 @@ jobs:
           PROJECTBASEDIR: "/project" # REMOVE_ME: Fixes https://github.com/SonarSource/sonarcloud-github-action/pull/58
           # Kept on the /mnt volume and carried between runs by actions/cache.
           CCACHE_DIR: "/project/ccache"
-          # One build needs about 1 GB, and all 14 matrix entries must fit
-          # in the repository's 10 GB Actions cache limit.
-          CCACHE_MAXSIZE: "1.5G"
         # Run the container as root so GitHub's file-command outputs
         # (GITHUB_OUTPUT/GITHUB_ENV) are writable by actions. The image's
         # "docker" user (UID 1000) does not match the runner user (UID 1001),
@@ -272,6 +269,8 @@ jobs:
             ls /home/docker/am-toolchains/brcm-arm-hnd/crosstools-*/ccache-real
             # The restored cache carries the previous run's statistics.
             ccache -z
+            # "ccache statistics" drops cache files older than this marker.
+            touch /tmp/ccache-start
         - name: "Build"
           if: matrix.cfg.skip == false
           run: |
@@ -315,6 +314,12 @@ jobs:
           shell: bash --noprofile --norc -e -o pipefail {0}
           run: |
             { echo "### ccache: ${MODEL} (${UI})"; echo '```'; ccache -s; echo '```'; } | tee -a "${GITHUB_STEP_SUMMARY}"
+            # Save only what this build used. ccache refreshes the mtime of
+            # every file it reads on a hit, so older files went unused. This
+            # keeps each saved cache at the size of one build.
+            find "${CCACHE_DIR}" -type f ! -newer /tmp/ccache-start -delete
+            # Recount the cache size after the deletions.
+            ccache -c
         - name: Save ccache
           if: matrix.cfg.skip == false
           uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
