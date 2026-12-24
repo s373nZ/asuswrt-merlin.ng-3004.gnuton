@@ -142,7 +142,9 @@ jobs:
           PROJECTBASEDIR: "/project" # REMOVE_ME: Fixes https://github.com/SonarSource/sonarcloud-github-action/pull/58
           # Kept on the /mnt volume and carried between runs by actions/cache.
           CCACHE_DIR: "/project/ccache"
-          CCACHE_MAXSIZE: "8G"
+          # One build needs about 1 GB, and all 14 matrix entries must fit
+          # in the repository's 10 GB Actions cache limit.
+          CCACHE_MAXSIZE: "1.5G"
         # Run the container as root so GitHub's file-command outputs
         # (GITHUB_OUTPUT/GITHUB_ENV) are writable by actions. The image's
         # "docker" user (UID 1000) does not match the runner user (UID 1001),
