@@ -264,7 +264,9 @@ jobs:
               # mtd-utils writes -Wp,-MD,.<file>.c.dep. ccache adds -MQ to
               # that, so make starts using the dependencies, and
               # mtd-utils-install rebuilds without the lzo include path.
-              printf '#!/bin/sh\ncase "$*" in *-Wp,-MD,*.c.dep*) exec %s "$@" ;; esac\nexec ccache %s "$@"\n' "${real}" "${real}" > "${drv}"
+              # /bin/sh is bash in this image. dash starts faster, and the
+              # script runs once per compiler call.
+              printf '#!/bin/dash\ncase "$*" in *-Wp,-MD,*.c.dep*) exec %s "$@" ;; esac\nexec ccache %s "$@"\n' "${real}" "${real}" > "${drv}"
               chmod 755 "${drv}"
             done
             # Fails if nothing was wrapped, e.g. after a toolchain image change.
