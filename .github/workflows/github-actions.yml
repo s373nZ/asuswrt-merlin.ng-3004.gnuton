@@ -197,8 +197,10 @@ jobs:
           # This step deliberately runs as root (container user) to prepare
           # the bind mounts before running the build as "docker".
           shell: bash --noprofile --norc -e -o pipefail {0}
+          # /home/docker already belongs to "docker" in the image. Chowning it
+          # anyway copies every toolchain file up into the container layer.
           run: |
-            chown -R docker:docker /github/home /home/docker /project
+            chown -R docker:docker /github/home /project
         - name: "Fetch code"
           if: matrix.cfg.skip == false
           run: |
