@@ -207,18 +207,15 @@ jobs:
             cd /project
             echo "Fetching ${GIT_REF} from ${GIT_REPO}"
             rm -rf "${PROJECT_DIR}"
-            if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-                mkdir -p "${PROJECT_DIR}"
-                cd "${PROJECT_DIR}"
-                git init --quiet
-                git remote add origin "${GIT_REPO}"
-                if git fetch --depth 1 origin "${GIT_REF}" && git checkout --quiet -b pr-build FETCH_HEAD; then
-                    echo "Code fetched successfully."
-                else
-                    echo "Failed to fetch code. Check the repository and settings."
-                    exit 1
-                fi
-            elif git clone --depth 1 --branch "${GIT_REF}" "${GIT_REPO}" "${PROJECT_DIR}"; then
+            mkdir -p "${PROJECT_DIR}"
+            cd "${PROJECT_DIR}"
+            git init --quiet
+            git remote add origin "${GIT_REPO}"
+            # Check out only this job's SDK tree, and download only the files
+            # it checks out. The other SDK trees are half of the checkout.
+            git config core.sparseCheckout true
+            printf '/*\n!/release/src-rt-5.*/\n/release/%s/\n' "${SDK}" > .git/info/sparse-checkout
+            if git fetch --depth 1 --filter=blob:none origin "${GIT_REF}" && git checkout --quiet FETCH_HEAD; then
                 echo "Code fetched successfully."
             else
                 echo "Failed to fetch code. Check the repository and settings."
