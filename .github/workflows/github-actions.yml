@@ -291,6 +291,8 @@ jobs:
               echo "SDK not supported"
               exit -1
             fi
+            # Host compiles call plain gcc and cc through PATH.
+            export PATH="/usr/lib/ccache:${PATH}"
             echo "----- hack-ish fix ---------"
             sudo ln -sf /home/docker/am-toolchains/brcm-arm-hnd /opt/toolchains
             echo "----- Check envs dir ---------"
