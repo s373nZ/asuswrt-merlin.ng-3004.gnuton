@@ -219,6 +219,8 @@ jobs:
             git remote add origin "${GIT_REPO}"
             # Check out only this job's SDK tree, and download only the files
             # it checks out. The other SDK trees are half of the checkout.
+            # git 2.25 accepts --filter only from a promisor remote.
+            git config remote.origin.promisor true
             git config core.sparseCheckout true
             printf '/*\n!/release/src-rt-5.*/\n/release/%s/\n' "${SDK}" > .git/info/sparse-checkout
             if git fetch --depth 1 --filter=blob:none origin "${GIT_REF}" && git checkout --quiet FETCH_HEAD; then
