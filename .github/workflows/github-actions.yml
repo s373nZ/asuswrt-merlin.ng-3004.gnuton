@@ -175,6 +175,12 @@ jobs:
             cd /
             echo "--- Disk available ----"
             df -h
+            # Temporary measurements for ci/optimize.
+            git --version
+            du -sh /home/docker/am-toolchains/.git /home/docker/am-toolchains/* 2>/dev/null || true
+            echo "not owned by docker: $(find /home/docker ! -user docker 2>/dev/null | wc -l)"
+            time (for i in $(seq 1000); do /bin/sh -c :; done)
+            time (for i in $(seq 1000); do /bin/dash -c :; done)
         - name: Install ccache
           if: matrix.cfg.skip == false
           shell: bash --noprofile --norc -e -o pipefail {0}
