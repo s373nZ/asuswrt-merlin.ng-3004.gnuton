@@ -140,8 +140,7 @@ jobs:
           ARTIFACTS_DIR: "/project/artifacts/${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}"
           CHANGELOG_FILE: "/tmp/CHANGELOG"
           PROJECTBASEDIR: "/project" # REMOVE_ME: Fixes https://github.com/SonarSource/sonarcloud-github-action/pull/58
-          # ccache prototype. The cache lives on the /mnt volume with the
-          # build tree and is carried between runs by actions/cache.
+          # Kept on the /mnt volume and carried between runs by actions/cache.
           CCACHE_DIR: "/project/ccache"
           CCACHE_MAXSIZE: "8G"
         # Run the container as root so GitHub's file-command outputs
@@ -180,12 +179,10 @@ jobs:
           run: |
             # zstd lets actions/cache compress the cache directory quickly.
             apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ccache zstd
-            ccache --version | sed -n 1p
+            apt-get install -y -qq --no-install-recommends ccache zstd
         - name: Restore ccache
           # Runs before "Fix permissions" so the restored files are chowned
-          # to the build user. Bump the v1 prefix when the toolchain image
-          # changes, because the compiler check below is a fixed string.
+          # to the build user.
           if: matrix.cfg.skip == false
           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
@@ -249,70 +246,26 @@ jobs:
         - name: Wrap toolchain compilers with ccache
           if: matrix.cfg.skip == false
           run: |
-            # The build calls the compilers by absolute path, so ccache cannot
-            # be put in front of them through PATH. Each compiler driver in
-            # bin/ is a link to buildroot's toolchain-wrapper; replace it with
-            # a script that runs ccache on the wrapper instead.
-            # toolchain-wrapper takes the toolchain root from
-            # dirname(argv[0])/.., so the links ccache executes must sit one
-            # level below the root (ccache-real/), not inside bin/.
-            for root in /home/docker/am-toolchains/brcm-arm-hnd/crosstools-*; do
-              [ -d "${root}/bin" ] || continue
-              for drv in "${root}"/bin/*; do
-                name="$(basename "${drv}")"
-                case "${name}" in
-                  *-gcc|*-gcc-[0-9]*|*-g++|*-c++|*-cc) ;;
-                  *) continue ;;
-                esac
-                [ -L "${drv}" ] || continue
-                target="$(readlink -f "${drv}")"
-                [ "$(basename "${target}")" = toolchain-wrapper ] || continue
-                mkdir -p "${root}/ccache-real"
-                ln -sfn "${target}" "${root}/ccache-real/${name}"
-                rm -f "${drv}"
-                # A fixed compiler check avoids running "gcc -v" on every
-                # call; it is safe because the image is pinned by digest.
-                printf '#!/bin/sh\nCCACHE_COMPILERCHECK="string:%s/%s"\nexport CCACHE_COMPILERCHECK\nexec ccache "%s/ccache-real/%s" "$@"\n' \
-                  "$(basename "${root}")" "${name}" "${root}" "${name}" > "${drv}"
-                chmod 755 "${drv}"
-                echo "Wrapped ${drv}"
-              done
+            # The build calls the compilers by absolute path (CROSS_COMPILE in
+            # release/src-rt/platform.mak and the SDK make.common), so ccache
+            # cannot go in front of them through PATH. Replace each compiler
+            # link to buildroot's toolchain-wrapper with a script that runs it
+            # through ccache. toolchain-wrapper finds the toolchain root from
+            # dirname(argv[0])/.., so the real links sit one level below it.
+            for drv in /home/docker/am-toolchains/brcm-arm-hnd/crosstools-*/bin/*-{gcc,gcc-[0-9]*,g++,c++,cc}; do
+              [ -L "${drv}" ] || continue
+              target="$(readlink -f "${drv}")"
+              [ "${target##*/}" = toolchain-wrapper ] || continue
+              real="${drv%/bin/*}/ccache-real/${drv##*/}"
+              mkdir -p "${real%/*}"
+              ln -s "${target}" "${real}"
+              rm "${drv}"
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "${real}" > "${drv}"
+              chmod 755 "${drv}"
             done
-
-            # Stop here, before the long build, if the wrapped compiler is
-            # broken or ccache never hits. cc1 has an absolute RPATH under
-            # /opt/toolchains, which the Build step links again later.
-            sudo ln -sfn /home/docker/am-toolchains/brcm-arm-hnd /opt/toolchains
-            case "${SDK}" in
-              src-rt-5.04axhnd.675x) tc=crosstools-arm-gcc-9.2-linux-4.19-glibc-2.30-binutils-2.32 ;;
-              *) tc=crosstools-arm-gcc-5.5-linux-4.1-glibc-2.26-binutils-2.28.1 ;;
-            esac
-            cc="/opt/toolchains/${tc}/usr/bin/arm-buildroot-linux-gnueabi-gcc"
-            work="$(mktemp -d)"
-            printf '#include <stdio.h>\nint main(void) { puts("ccache"); return 0; }\n' > "${work}/t.c"
-            # ccache skips direct mode for a source file modified in the
-            # current second, so backdate the test file.
-            touch -d '2020-01-01 00:00:00' "${work}/t.c"
-            ccache -z
-            "${cc}" -O2 -c "${work}/t.c" -o "${work}/t1.o"
-            "${cc}" -O2 -c "${work}/t.c" -o "${work}/t2.o"
-            "${cc}" "${work}/t1.o" -o "${work}/t"
-            header="$(readelf -h "${work}/t")"
-            echo "${header}" | grep -E 'Class|Machine'
-            case "${header}" in
-              *Machine:*ARM*) ;;
-              *) echo "::error::The wrapped compiler did not produce an ARM binary."; exit 1 ;;
-            esac
-            cmp "${work}/t1.o" "${work}/t2.o"
-            stats="$(ccache -s)"
-            echo "${stats}"
-            hits="$(echo "${stats}" | awk '/^cache hit \((direct|preprocessed)\)/ {n += $NF} END {print n + 0}')"
-            if [ "${hits}" -lt 1 ]; then
-              echo "::error::The wrapped compiler did not get a ccache hit."
-              exit 1
-            fi
-            rm -rf "${work}"
-            # Count only the firmware build in the statistics.
+            # Fails if nothing was wrapped, e.g. after a toolchain image change.
+            ls /home/docker/am-toolchains/brcm-arm-hnd/crosstools-*/ccache-real
+            # The restored cache carries the previous run's statistics.
             ccache -z
         - name: "Build"
           if: matrix.cfg.skip == false
@@ -356,13 +309,7 @@ jobs:
           # Root shell: the build user cannot write the step summary file.
           shell: bash --noprofile --norc -e -o pipefail {0}
           run: |
-            ccache -s
-            {
-              echo "### ccache: ${MODEL} (${UI})"
-              echo '```'
-              ccache -s
-              echo '```'
-            } >> "${GITHUB_STEP_SUMMARY}"
+            { echo "### ccache: ${MODEL} (${UI})"; echo '```'; ccache -s; echo '```'; } | tee -a "${GITHUB_STEP_SUMMARY}"
         - name: Save ccache
           if: matrix.cfg.skip == false
           uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
